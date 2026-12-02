@@ -5,6 +5,9 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- Error stack traces name the source file relative to the project
+         (DatabaseTableHttpClient\Program.cs:line 140), not the build machine's path. -->
+    <PathMap>$(MSBuildProjectDirectory)=DatabaseTableHttpClient</PathMap>
   </PropertyGroup>
 
   <ItemGroup>
@@ -14,9 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="config/config.schema.json">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
+    <!-- Built into the exe, so a published copy never runs against a missing or older schema
+         (a single-file publish does not reliably copy loose content files next to the exe). -->
+    <None Remove="config/config.schema.json" />
+    <EmbeddedResource Include="config/config.schema.json" LogicalName="config.schema.json" />
   </ItemGroup>
 
 </Project>

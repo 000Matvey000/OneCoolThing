@@ -3,7 +3,7 @@
   "title": "DatabaseTableHttpClient Integration Config",
   "type": "object",
   "additionalProperties": false,
-  "required": ["integrationName", "database", "mapping", "grainChecker", "http", "tracking"],
+  "required": ["integrationName", "database", "http", "tracking"],
   "properties": {
     "integrationName": { "type": "string", "minLength": 1 },
     "database": {
@@ -14,12 +14,25 @@
         "provider": { "type": "string", "enum": ["sqlserver", "postgresql"] },
         "connectionString": { "type": "string", "minLength": 1 },
         "table": { "type": "string", "minLength": 1 },
-        "sourceQuery": { "type": "string", "minLength": 1 }
+        "sourceQuery": { "type": "string", "minLength": 1 },
+        "parameters": { "$ref": "#/$defs/parameterMap" },
+        "commandTimeoutSeconds": { "type": "integer" }
       },
       "anyOf": [
         { "required": ["table"] },
         { "required": ["sourceQuery"] }
       ]
+    },
+    "preProcess": { "$ref": "#/$defs/procedure" },
+    "postProcess": { "$ref": "#/$defs/procedure" },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["mapping", "column"] },
+        "column": { "type": "string", "minLength": 1 },
+        "keyColumn": { "type": "string", "minLength": 1 }
+      }
     },
     "mapping": {
       "type": "object",
@@ -59,6 +72,40 @@
         "headers": {
           "type": "object",
           "additionalProperties": { "type": "string" }
+        },
+        "timeoutSeconds": { "type": "integer" },
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tokenUrl"],
+          "properties": {
+            "type": { "type": "string", "enum": ["bearerToken"] },
+            "tokenUrl": { "type": "string", "minLength": 1 },
+            "basicAuth": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["username", "password"],
+              "properties": {
+                "username": { "type": "string", "minLength": 1 },
+                "password": { "type": "string", "minLength": 1 }
+              }
+            },
+            "tokenStore": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["table"],
+              "properties": {
+                "table": { "type": "string", "minLength": 1 },
+                "refreshOn401AfterHours": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "tokenBody": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "tokenBodyFormat": { "type": "string", "enum": ["json", "form"] },
+            "tokenProperty": { "type": "string", "minLength": 1 }
+          }
         }
       }
     },
@@ -67,7 +114,8 @@
       "additionalProperties": false,
       "required": ["table"],
       "properties": {
-        "table": { "type": "string", "minLength": 1 }
+        "table": { "type": "string", "minLength": 1 },
+        "batchId": { "type": "string", "minLength": 1 }
       }
     },
     "directories": {
@@ -89,6 +137,27 @@
       "properties": {
         "source": { "type": "string", "minLength": 1 },
         "target": { "type": "string", "minLength": 1 }
+      }
+    },
+    "parameterMap": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+    },
+    "procedure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["procedure"],
+      "properties": {
+        "procedure": { "type": "string", "minLength": 1 },
+        "parameters": { "$ref": "#/$defs/parameterMap" },
+        "outputParameters": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "successReturnCodes": {
+          "type": "array",
+          "items": { "type": "integer" }
+        }
       }
     }
   }
