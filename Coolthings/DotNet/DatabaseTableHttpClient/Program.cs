@@ -106,6 +106,7 @@ if (!File.Exists(configPath))
 }
 
 RunLog? log = null;
+RuntimeDirectories? runtime = null;
 try
 {
     var configText = await File.ReadAllTextAsync(configPath);
@@ -115,7 +116,7 @@ try
 
     config.Validate();
 
-    var runtime = RuntimeDirectories.From(config.Directories);
+    runtime = RuntimeDirectories.From(config.Directories);
     runtime.EnsureDirectories();
 
     log = new RunLog(runtime.CreateFilePath(runtime.LogDirectory, "run", ".log"));
@@ -284,9 +285,10 @@ catch (Exception ex)
             await log.WriteAsync("FAILED: " + ex);
         }
 
-        var fallbackDirectory = RuntimeDirectories.Fallback();
-        fallbackDirectory.EnsureDirectories();
-        var errorPath = fallbackDirectory.CreateFilePath(fallbackDirectory.ErrorDirectory, "error", ".log");
+        // the configured error folder once the config was read, else ./error
+        var errorDirectories = runtime ?? RuntimeDirectories.Fallback();
+        errorDirectories.EnsureDirectories();
+        var errorPath = errorDirectories.CreateFilePath(errorDirectories.ErrorDirectory, "error", ".log");
         await File.AppendAllTextAsync(errorPath, $"[{DateTimeOffset.UtcNow:O}] {ex}{Environment.NewLine}");
     }
     catch
@@ -839,7 +841,8 @@ file static class ValueResolver
             raw = json.ValueKind switch
             {
                 JsonValueKind.String => json.GetString(),
-                JsonValueKind.Number => json.TryGetInt64(out var l) ? l : json.GetDouble(),
+                // boxed separately: "? l : GetDouble()" alone would make every number a double
+                JsonValueKind.Number => json.TryGetInt64(out var l) ? (object)l : json.GetDouble(),
                 JsonValueKind.True => true,
                 JsonValueKind.False => false,
                 JsonValueKind.Null => null,
