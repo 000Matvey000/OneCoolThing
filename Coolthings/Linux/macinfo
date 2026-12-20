@@ -1,0 +1,480 @@
+#!/usr/bin/env zsh
+# =============================================================================
+#  macinfo — macOS system information utility (zsh)
+#  Storage • Memory • Performance • Network • Ports • Battery • Speed test
+# =============================================================================
+
+emulate -R zsh
+setopt pipe_fail extended_glob
+
+SCRIPT_NAME=${0:t}
+VERSION="1.0.0"
+TOP_N=10
+WATCH=0
+DU_PATH=""
+typeset -a SECTIONS
+
+# ----------------------------------------------------------------- colors ---
+USE_COLOR=1
+[[ -t 1 ]] || USE_COLOR=0
+[[ -n ${NO_COLOR:-} ]] && USE_COLOR=0
+(( ${@[(Ie)--no-color]} )) && USE_COLOR=0
+
+if (( USE_COLOR )); then
+  C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'; C_DIM=$'\e[2m'
+  C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
+  C_BLUE=$'\e[34m'; C_CYAN=$'\e[36m'
+else
+  C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""
+  C_YELLOW=""; C_BLUE=""; C_CYAN=""
+fi
+
+# ---------------------------------------------------------------- helpers ---
+header() { printf "\n%s%s━━━ %s ━━━%s\n" "$C_BOLD" "$C_CYAN" "$1" "$C_RESET"; }
+kv()     { printf "  %s%-24s%s %s\n" "$C_BOLD" "$1" "$C_RESET" "${2:-n/a}"; }
+info()   { printf "  %s%s%s\n" "$C_DIM" "$1" "$C_RESET"; }
+warn()   { printf "  %s⚠️  %s%s\n" "$C_YELLOW" "$1" "$C_RESET"; }
+err()    { printf "%s❌ %s%s\n" "$C_RED" "$1" "$C_RESET" >&2; }
+have()   { (( $+commands[$1] )); }
+
+# bytes -> human readable
+human() {
+  awk -v b="${1:-0}" 'BEGIN{split("B KB MB GB TB PB",u," ");i=1;
+    while(b>=1024&&i<6){b/=1024;i++}; printf "%.1f %s",b,u[i]}'
+}
+
+# usage bar: bar <percent>
+bar() {
+  local pct=${1%%.*} w=30 f filled="" empty="" c
+  [[ $pct == <-> ]] || pct=0
+  (( pct > 100 )) && pct=100
+  f=$(( pct * w / 100 ))
+  repeat $f filled+="█"
+  repeat $(( w - f )) empty+="░"
+  c=$C_GREEN; (( pct >= 75 )) && c=$C_YELLOW; (( pct >= 90 )) && c=$C_RED
+  printf "%s%s%s%s%s %s%%" "$c" "$filled" "$C_DIM" "$empty" "$C_RESET" "$pct"
+}
+
+add_section() {
+  local s
+  for s in "$@"; do
+    (( ${SECTIONS[(Ie)$s]} )) || SECTIONS+=("$s")
+  done
+}
+
+# ------------------------------------------------------------------- help ---
+show_help() {
+  cat <<EOF
+${C_BOLD}${C_CYAN}🍎 $SCRIPT_NAME v$VERSION${C_RESET} — macOS system information utility
+
+${C_BOLD}USAGE${C_RESET}
+  $SCRIPT_NAME [sections...] [options]
+  $SCRIPT_NAME <section-word> [<section-word> ...]
+
+${C_BOLD}SECTIONS${C_RESET}
+  -a, --all                 Overview, storage, memory, performance, network, battery
+  -o, --overview            OS version, model, chip/CPU, cores, RAM, uptime
+  -s, --storage             Mounted volumes, capacity, APFS free space, SMART status
+  -d, --disk-usage [PATH]   Largest items inside PATH (default: \$HOME)
+  -m, --memory              App/wired/compressed memory, pressure level, swap
+  -p, --performance         CPU usage, load average, thermal state, top processes
+  -n, --network             Interfaces, IPs, gateway, DNS, Wi-Fi, ping, public IP
+  -l, --ports               Listening TCP ports (use sudo to see all processes)
+  -b, --battery             Power source, charge, health, cycle count, Low Power Mode
+  -q, --speedtest           Internet speed test via Apple networkQuality (~20s)
+
+${C_BOLD}OPTIONS${C_RESET}
+  -t, --top N               Rows for process / disk-usage lists (1-100, default 10)
+  -w, --watch [SECONDS]     Refresh the selected sections every N sec (default 5)
+      --no-color            Disable colored output (NO_COLOR env var also honored)
+  -v, --version             Show version
+  -h, --help                Show this help (also shown when run with no arguments)
+
+${C_BOLD}SECTION WORDS${C_RESET} (alternative to flags)
+  all, overview, storage, du, memory, performance|perf|cpu,
+  network|net, ports, battery|power, speedtest
+
+${C_BOLD}EXAMPLES${C_RESET}
+  $SCRIPT_NAME -a                   # full report
+  $SCRIPT_NAME -smn                 # storage + memory + network (combined flags)
+  $SCRIPT_NAME storage network      # same idea using words
+  $SCRIPT_NAME -p -t 15 -w 3        # live top-15 processes, refresh every 3s
+  $SCRIPT_NAME -d ~/Library -t 20   # 20 largest items in ~/Library
+  sudo $SCRIPT_NAME -l              # every listening port, all users
+EOF
+}
+
+# --------------------------------------------------------------- overview ---
+show_overview() {
+  header "🖥️  System Overview"
+  local hw boot secs model chip pcores ecores
+  hw=$(system_profiler SPHardwareDataType 2>/dev/null)
+  model=$(awk -F': ' '/Model Name/{print $2; exit}' <<< "$hw")
+  chip=$(awk -F': ' '/Chip:|Processor Name/{print $2; exit}' <<< "$hw")
+  [[ -z $chip ]] && chip=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
+
+  kv "Computer Name" "$(scutil --get ComputerName 2>/dev/null)"
+  kv "Hostname"      "$(hostname)"
+  kv "macOS"         "$(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+  kv "Kernel"        "$(uname -sr)"
+  kv "Model"         "${model:-n/a} [$(sysctl -n hw.model)]"
+  kv "Chip / CPU"    "$chip ($(uname -m))"
+
+  pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null)
+  ecores=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null)
+  if [[ -n $pcores && -n $ecores ]]; then
+    kv "Cores" "$(sysctl -n hw.physicalcpu) physical ($pcores P + $ecores E), $(sysctl -n hw.logicalcpu) logical"
+  else
+    kv "Cores" "$(sysctl -n hw.physicalcpu) physical, $(sysctl -n hw.logicalcpu) logical"
+  fi
+  kv "Memory (RAM)" "$(human $(sysctl -n hw.memsize))"
+
+  boot=$(sysctl -n kern.boottime | sed -E 's/^\{ sec = ([0-9]+).*/\1/')
+  if [[ $boot == <-> ]]; then
+    secs=$(( $(date +%s) - boot ))
+    kv "Uptime" "$(( secs / 86400 ))d $(( secs % 86400 / 3600 ))h $(( secs % 3600 / 60 ))m (booted $(date -r $boot '+%Y-%m-%d %H:%M'))"
+  fi
+  kv "User / Shell" "$USER / zsh $ZSH_VERSION"
+}
+
+# ---------------------------------------------------------------- storage ---
+show_storage() {
+  header "💾 Storage"
+  printf "  %s%-34s %10s %10s %10s  %6s%s\n" "$C_BOLD" "Mount" "Size" "Used" "Avail" "Use%" "$C_RESET"
+  df -kPl 2>/dev/null | awk -v R="$C_RED" -v Y="$C_YELLOW" -v G="$C_GREEN" -v N="$C_RESET" '
+    function h(k){ split("KB MB GB TB PB",u," "); i=1; while(k>=1024&&i<5){k/=1024;i++}; return sprintf("%.1f %s",k,u[i]) }
+    NR==1 {next}
+    $1 ~ /^(devfs|map)/ {next}
+    {
+      mnt=$6; for(i=7;i<=NF;i++) mnt=mnt" "$i
+      if (mnt ~ /^\/System\/Volumes\// && mnt != "/System/Volumes/Data") next
+      if (mnt ~ /CoreSimulator/) next
+      pct=$5; sub(/%/,"",pct); pct+=0; c=(pct>=90)?R:((pct>=75)?Y:G)
+      printf "  %-34s %10s %10s %10s  %s%5s%%%s\n", substr(mnt,1,34), h($2), h($3), h($4), c, pct, N
+    }'
+
+  local dinfo
+  dinfo=$(diskutil info / 2>/dev/null)
+  dget() { awk -F': +' -v k="$1" 'index($0,k){print $2; exit}' <<< "$dinfo" | sed 's/ (.*//'; }
+  print
+  kv "Boot Volume"          "$(dget 'Volume Name:')"
+  kv "File System"          "$(dget 'File System Personality:')"
+  kv "Container Free Space" "$(dget 'Container Free Space:')"
+  kv "Solid State"          "$(dget 'Solid State:')"
+  kv "SMART Status"         "$(dget 'SMART Status:')"
+  info "ℹ️  APFS volumes share one container, so '/' and '/System/Volumes/Data' show the same Avail."
+}
+
+# ------------------------------------------------------------- disk usage ---
+show_disk_usage() {
+  local target=${DU_PATH:-$HOME}
+  target=${target:A}
+  header "📁 Largest Items in $target (top $TOP_N)"
+  if [[ ! -d $target ]]; then
+    err "Not a directory: $target"; return 1
+  fi
+  info "Scanning… (macOS may ask for permission to access protected folders)"
+  printf "  %s%10s  %s%s\n" "$C_BOLD" "Size" "Path" "$C_RESET"
+  du -xsk -- "$target"/*(ND) 2>/dev/null | sort -rn | head -n $TOP_N | awk -F'\t' '
+    function h(k){ split("KB MB GB TB PB",u," "); i=1; while(k>=1024&&i<5){k/=1024;i++}; return sprintf("%.1f %s",k,u[i]) }
+    { printf "  %10s  %s\n", h($1), $2 }'
+}
+
+# ----------------------------------------------------------------- memory ---
+show_memory() {
+  header "🧠 Memory"
+  local -A vm
+  local k v page total anon purg wired comp fileb app wb cb used cached pct lvl lvl_txt
+  page=$(vm_stat | head -1 | grep -Eo '[0-9]+')
+  [[ -z $page ]] && page=$(sysctl -n hw.pagesize)
+  total=$(sysctl -n hw.memsize)
+
+  while IFS=: read -r k v; do
+    v=${v//[^0-9]/}; k=${k// /_}
+    [[ -n $v ]] && vm[$k]=$v
+  done < <(vm_stat | tail -n +2)
+
+  anon=${vm[Anonymous_pages]:-0};  purg=${vm[Pages_purgeable]:-0}
+  wired=${vm[Pages_wired_down]:-0}; comp=${vm[Pages_occupied_by_compressor]:-0}
+  fileb=${vm[File-backed_pages]:-0}
+
+  app=$(( (anon - purg) * page )); (( app < 0 )) && app=0
+  wb=$(( wired * page )); cb=$(( comp * page ))
+  used=$(( app + wb + cb ))
+  cached=$(( (fileb + purg) * page ))
+  pct=$(( used * 100 / total ))
+
+  kv "Physical Memory" "$(human $total)"
+  kv "Memory Used"     "$(human $used)  $(bar $pct)"
+  kv "  App Memory"    "$(human $app)"
+  kv "  Wired"         "$(human $wb)"
+  kv "  Compressed"    "$(human $cb)"
+  kv "Cached Files"    "$(human $cached)"
+
+  lvl=$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null)
+  case $lvl in
+    1) lvl_txt="${C_GREEN}Normal 🟢${C_RESET}" ;;
+    2) lvl_txt="${C_YELLOW}Warning 🟡${C_RESET}" ;;
+    4) lvl_txt="${C_RED}Critical 🔴${C_RESET}" ;;
+    *) lvl_txt="Unknown" ;;
+  esac
+  kv "Memory Pressure" "$lvl_txt"
+  have memory_pressure && kv "System-wide Free" "$(memory_pressure 2>/dev/null | awk -F': ' '/free percentage/{print $2}')"
+  kv "Swap" "$(sysctl -n vm.swapusage 2>/dev/null)"
+  info "ℹ️  Values approximate Activity Monitor's Memory tab."
+}
+
+# ------------------------------------------------------------ performance ---
+show_processes() {
+  local flag=$1 title=$2
+  header "$title"
+  printf "  %s%-7s %6s %6s %10s  %-14s %s%s\n" "$C_BOLD" "PID" "CPU%" "MEM%" "RSS" "USER" "COMMAND" "$C_RESET"
+  ps -Ao pid=,pcpu=,pmem=,rss=,user=,comm= $flag 2>/dev/null | head -n $TOP_N | awk '
+    function h(k){ split("KB MB GB TB",u," "); i=1; while(k>=1024&&i<4){k/=1024;i++}; return sprintf("%.1f %s",k,u[i]) }
+    { pid=$1; cpu=$2; mem=$3; rss=$4; usr=$5
+      $1=$2=$3=$4=$5=""; sub(/^ +/,"")
+      n=split($0,p,"/"); name=p[n]
+      printf "  %-7s %6s %6s %10s  %-14s %s\n", pid, cpu, mem, h(rss), substr(usr,1,14), substr(name,1,40) }'
+}
+
+show_performance() {
+  header "⚡ Performance"
+  local la ncpu topout cpu_line u s idle busy procs therm
+  la=$(sysctl -n vm.loadavg | tr -d '{}' | xargs)
+  ncpu=$(sysctl -n hw.logicalcpu)
+  kv "Load Avg (1/5/15m)" "$la  (${ncpu} logical CPUs)"
+
+  info "Sampling CPU for ~1s…"
+  topout=$(top -l 2 -n 0 -s 1 2>/dev/null)
+  cpu_line=$(grep '^CPU usage' <<< "$topout" | tail -1)
+  u=$(awk '{print $3}' <<< "$cpu_line"); s=$(awk '{print $5}' <<< "$cpu_line"); idle=$(awk '{print $7}' <<< "$cpu_line")
+  busy=$(awk -v i="${idle%\%}" 'BEGIN{printf "%d", 100-i+0.5}')
+  kv "CPU Busy"   "$(bar $busy)"
+  kv "CPU Detail" "user $u • sys $s • idle $idle"
+
+  procs=$(grep '^Processes' <<< "$topout" | tail -1 | sed 's/^Processes: //; s/\.$//')
+  kv "Processes" "$procs"
+
+  therm=$(pmset -g therm 2>/dev/null | grep -iE 'warning|limit' | head -1 | sed 's/^[[:space:]]*//')
+  kv "Thermal State" "$therm"
+
+  show_processes -r "🔥 Top $TOP_N Processes by CPU"
+  show_processes -m "🐘 Top $TOP_N Processes by Memory"
+}
+
+# ---------------------------------------------------------------- network ---
+show_network() {
+  header "🌐 Network"
+  local route iface gw port ssid pub dns ping_out loss avg counters line p i ifinfo ip4 st
+  local -A ports
+
+  while IFS= read -r line; do
+    [[ $line == "Hardware Port: "* ]] && p=${line#Hardware Port: }
+    [[ $line == "Device: "* ]] && ports[${line#Device: }]=$p
+  done < <(networksetup -listallhardwareports 2>/dev/null)
+
+  route=$(route -n get default 2>/dev/null)
+  iface=$(awk '/interface:/{print $2}' <<< "$route")
+  gw=$(awk '/gateway:/{print $2}' <<< "$route")
+
+  if [[ -n $iface ]]; then
+    port=${ports[$iface]:-unknown}
+    kv "Default Interface" "$iface ($port)"
+    kv "Local IPv4"        "$(ipconfig getifaddr $iface 2>/dev/null)"
+    kv "MAC Address"       "$(ifconfig $iface 2>/dev/null | awk '/ether/{print $2; exit}')"
+    kv "Gateway"           "$gw"
+    if [[ $port == Wi-Fi ]]; then
+      ssid=$(ipconfig getsummary $iface 2>/dev/null | awk -F' SSID : ' '/ SSID : /{print $2; exit}')
+      kv "Wi-Fi SSID" "${ssid:-unavailable (may require Location Services)}"
+    fi
+    counters=$(netstat -ibn -I $iface 2>/dev/null | awk 'NR==2{print $7, $10}')
+    kv "Traffic Since Boot" "⬇ $(human ${counters%% *})  ⬆ $(human ${counters##* })"
+  else
+    warn "No default route — this Mac appears to be offline."
+  fi
+
+  dns=$(scutil --dns 2>/dev/null | awk '/nameserver\[[0-9]+\]/{print $3}' | awk '!seen[$0]++' | head -n 4 | tr '\n' ' ')
+  kv "DNS Servers" "$dns"
+
+  if dscacheutil -q host -a name apple.com 2>/dev/null | grep -q ip_address; then
+    kv "DNS Resolution" "${C_GREEN}OK ✅${C_RESET}"
+  else
+    kv "DNS Resolution" "${C_RED}FAILED ❌${C_RESET}"
+  fi
+
+  ping_out=$(ping -c 3 -q -t 5 1.1.1.1 2>/dev/null)
+  loss=$(grep -Eo '[0-9.]+% packet loss' <<< "$ping_out")
+  avg=$(awk -F'/' '/round-trip/{print $5}' <<< "$ping_out")
+  if [[ -n $avg ]]; then
+    kv "Ping 1.1.1.1" "avg ${avg} ms, ${loss}"
+  else
+    kv "Ping 1.1.1.1" "${C_RED}unreachable ❌${C_RESET}"
+  fi
+
+  pub=$(curl -s --max-time 4 https://api.ipify.org 2>/dev/null)
+  kv "Public IP" "${pub:-unavailable}"
+
+  print "\n  ${C_BOLD}Active Interfaces${C_RESET}"
+  printf "  %s%-10s %-24s %-16s%s\n" "$C_BOLD" "Interface" "Hardware Port" "IPv4" "$C_RESET"
+  for i in ${=$(ifconfig -l)}; do
+    [[ $i == lo0 ]] && continue
+    ifinfo=$(ifconfig $i 2>/dev/null)
+    ip4=$(awk '/inet /{print $2; exit}' <<< "$ifinfo")
+    st=0
+    [[ $ifinfo == *"status: active"* ]] && st=1
+    [[ -n $ip4 ]] && st=1
+    (( st )) || continue
+    printf "  %-10s %-24s %-16s\n" "$i" "${ports[$i]:-virtual/other}" "${ip4:--}"
+  done
+}
+
+# ------------------------------------------------------------------ ports ---
+show_ports() {
+  header "🔌 Listening TCP Ports"
+  (( EUID == 0 )) || info "ℹ️  Showing your processes only — run with sudo to see all."
+  printf "  %s%-22s %-8s %-14s %s%s\n" "$C_BOLD" "COMMAND" "PID" "USER" "ADDRESS:PORT" "$C_RESET"
+  lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1{printf "  %-22s %-8s %-14s %s\n", substr($1,1,22), $2, substr($3,1,14), $9}' | sort -u
+}
+
+# ------------------------------------------------------------------ power ---
+show_battery() {
+  header "🔋 Power & Battery"
+  local batt src line pct state remain sp lpm
+  batt=$(pmset -g batt 2>/dev/null)
+  src=$(sed -n "s/.*'\(.*\)'.*/\1/p" <<< "$batt" | head -1)
+  kv "Power Source" "$src"
+
+  line=$(grep InternalBattery <<< "$batt")
+  if [[ -z $line ]]; then
+    info "No internal battery detected (desktop Mac)."
+  else
+    pct=$(grep -Eo '[0-9]+%' <<< "$line" | head -1)
+    state=$(awk -F'; ' '{print $2}' <<< "$line")
+    remain=$(awk -F'; ' '{print $3}' <<< "$line" | sed 's/ present.*//')
+    kv "Charge" "$(bar ${pct%\%})"
+    kv "State"  "$state"
+    kv "Time Remaining" "$remain"
+    sp=$(system_profiler SPPowerDataType 2>/dev/null)
+    kv "Cycle Count"      "$(awk -F': ' '/Cycle Count/{print $2; exit}' <<< "$sp")"
+    kv "Condition"        "$(awk -F': ' '/Condition/{print $2; exit}' <<< "$sp")"
+    kv "Maximum Capacity" "$(awk -F': ' '/Maximum Capacity/{print $2; exit}' <<< "$sp")"
+  fi
+  lpm=$(pmset -g 2>/dev/null | awk '/lowpowermode/{print $2; exit}')
+  [[ -n $lpm ]] && kv "Low Power Mode" "$([[ $lpm == 1 ]] && print On || print Off)"
+}
+
+# -------------------------------------------------------------- speedtest ---
+show_speedtest() {
+  header "🚀 Internet Speed Test"
+  if have networkQuality; then
+    info "Running Apple networkQuality (about 20 seconds)…"
+    networkQuality -s 2>&1 | sed 's/^/  /'
+  else
+    warn "networkQuality requires macOS 12 (Monterey) or later."
+  fi
+}
+
+# ------------------------------------------------------------------- main ---
+banner() {
+  printf "%s%s🍎 %s v%s%s  %s•  %s  •  %s%s\n" "$C_BOLD" "$C_BLUE" "$SCRIPT_NAME" "$VERSION" "$C_RESET" \
+    "$C_DIM" "$(hostname -s)" "$(date '+%Y-%m-%d %H:%M:%S')" "$C_RESET"
+}
+
+run_sections() {
+  local s
+  banner
+  for s in $SECTIONS; do
+    case $s in
+      overview)    show_overview ;;
+      storage)     show_storage ;;
+      diskusage)   show_disk_usage ;;
+      memory)      show_memory ;;
+      performance) show_performance ;;
+      network)     show_network ;;
+      ports)       show_ports ;;
+      battery)     show_battery ;;
+      speedtest)   show_speedtest ;;
+    esac
+  done
+  print
+}
+
+parse_args() {
+  local -a args
+  local a next c
+  local -i i
+
+  # expand combined short flags: -smn -> -s -m -n
+  for a in "$@"; do
+    if [[ $a == -[a-zA-Z](#c2,) ]]; then
+      for c in ${(s::)a#-}; do args+=("-$c"); done
+    else
+      args+=("$a")
+    fi
+  done
+
+  i=1
+  while (( i <= $#args )); do
+    a=${args[i]}
+    next=${args[i+1]:-}
+    case $a in
+      -h|--help|help)              show_help; exit 0 ;;
+      -v|--version|version)        print "$SCRIPT_NAME $VERSION"; exit 0 ;;
+      -a|--all|all)                add_section overview storage memory performance network battery ;;
+      -o|--overview|overview)      add_section overview ;;
+      -s|--storage|storage)        add_section storage ;;
+      -m|--memory|memory|mem)      add_section memory ;;
+      -p|--performance|performance|perf|cpu) add_section performance ;;
+      -n|--network|network|net)    add_section network ;;
+      -l|--ports|ports)            add_section ports ;;
+      -b|--battery|battery|power)  add_section battery ;;
+      -q|--speedtest|speedtest)    add_section speedtest ;;
+      -d|--disk-usage|du)
+        add_section diskusage
+        if [[ -n $next && $next != -* && ( -e $next || $next == */* ) ]]; then
+          DU_PATH=$next; (( i++ ))
+        fi ;;
+      -t|--top)
+        if [[ $next == <1-100> ]]; then
+          TOP_N=$next; (( i++ ))
+        else
+          err "--top requires a number between 1 and 100"; exit 1
+        fi ;;
+      -w|--watch)
+        WATCH=5
+        if [[ $next == <1-3600> ]]; then WATCH=$next; (( i++ )); fi ;;
+      --no-color) ;;
+      *)
+        err "Unknown option: $a"
+        print "Run '$SCRIPT_NAME --help' for usage." >&2
+        exit 1 ;;
+    esac
+    (( i++ ))
+  done
+}
+
+main() {
+  if (( $# == 0 )); then show_help; exit 0; fi
+  parse_args "$@"
+
+  if [[ $OSTYPE != darwin* ]]; then
+    err "$SCRIPT_NAME is designed for macOS (detected: $OSTYPE)."; exit 1
+  fi
+  if (( $#SECTIONS == 0 )); then
+    err "No section selected."; print "Run '$SCRIPT_NAME --help' for usage." >&2; exit 1
+  fi
+
+  if (( WATCH > 0 )); then
+    trap 'print "\n👋 Bye!"; exit 0' INT
+    while true; do
+      clear
+      run_sections
+      printf "%sRefreshing every %ss — press Ctrl+C to exit%s\n" "$C_DIM" "$WATCH" "$C_RESET"
+      sleep $WATCH
+    done
+  else
+    run_sections
+  fi
+}
+
+main "$@"
