@@ -1,0 +1,966 @@
+#!/usr/bin/env zsh
+
+set -u
+
+SCRIPT_NAME="linuxinfo"
+VERSION="1.0.0"
+OUTPUT_MODE="text"
+USE_COLOR=1
+
+if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then
+  USE_COLOR=0
+fi
+
+if [ "${TERM:-}" = "dumb" ]; then
+  USE_COLOR=0
+fi
+
+c_reset() { [ "$USE_COLOR" -eq 1 ] && printf '\033[0m'; }
+c_bold() { [ "$USE_COLOR" -eq 1 ] && printf '\033[1m'; }
+c_dim() { [ "$USE_COLOR" -eq 1 ] && printf '\033[2m'; }
+c_red() { [ "$USE_COLOR" -eq 1 ] && printf '\033[31m'; }
+c_green() { [ "$USE_COLOR" -eq 1 ] && printf '\033[32m'; }
+c_yellow() { [ "$USE_COLOR" -eq 1 ] && printf '\033[33m'; }
+c_cyan() { [ "$USE_COLOR" -eq 1 ] && printf '\033[36m'; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+section() {
+  printf "\n%s%s== %s ==%s\n" "$(c_bold)" "$(c_cyan)" "$1" "$(c_reset)"
+}
+
+kv() {
+  printf "  %s%-22s%s %s\n" "$(c_bold)" "$1" "$(c_reset)" "$2"
+}
+
+warn() {
+  printf "  %sWARN%s %s\n" "$(c_yellow)" "$(c_reset)" "$1"
+}
+
+err() {
+  printf "%sERROR%s %s\n" "$(c_red)" "$(c_reset)" "$1" >&2
+}
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+human_kb() {
+  awk -v kb="${1:-0}" 'BEGIN {
+    split("KB MB GB TB PB", u, " ");
+    i = 1;
+    while (kb >= 1024 && i < 5) { kb /= 1024; i++ }
+    printf "%.1f %s", kb, u[i]
+  }'
+}
+
+percent_color() {
+  p=${1%%.*}
+  if [ "$p" -ge 90 ] 2>/dev/null; then
+    printf '%s' "$(c_red)"
+  elif [ "$p" -ge 75 ] 2>/dev/null; then
+    printf '%s' "$(c_yellow)"
+  else
+    printf '%s' "$(c_green)"
+  fi
+}
+
+bar() {
+  p=${1%%.*}
+  width=20
+  [ -z "$p" ] && p=0
+  [ "$p" -lt 0 ] 2>/dev/null && p=0
+  [ "$p" -gt 100 ] 2>/dev/null && p=100
+  fill=$((p * width / 100))
+  empty=$((width - fill))
+  out_fill=""
+  out_empty=""
+  i=0
+  while [ "$i" -lt "$fill" ]; do out_fill="${out_fill}#"; i=$((i + 1)); done
+  i=0
+  while [ "$i" -lt "$empty" ]; do out_empty="${out_empty}-"; i=$((i + 1)); done
+  printf "%s[%s%s]%s %s%%" "$(percent_color "$p")" "$out_fill" "$out_empty" "$(c_reset)" "$p"
+}
+
+uptime_human() {
+  if [ -r /proc/uptime ]; then
+    secs=$(awk '{print int($1)}' /proc/uptime)
+    d=$((secs / 86400))
+    h=$((secs % 86400 / 3600))
+    m=$((secs % 3600 / 60))
+    printf "%sd %sh %sm" "$d" "$h" "$m"
+  else
+    uptime 2>/dev/null | sed 's/.*up \([^,]*\),.*/\1/'
+  fi
+}
+
+primary_ip() {
+  if have ip; then
+    ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}'
+  elif have hostname; then
+    hostname -I 2>/dev/null | awk '{print $1}'
+  fi
+}
+
+load_avg() {
+  if [ -r /proc/loadavg ]; then
+    awk '{printf "%s %s %s", $1, $2, $3}' /proc/loadavg
+  else
+    uptime 2>/dev/null | sed 's/.*load average[s]*: //'
+  fi
+}
+
+mem_snapshot() {
+  awk '
+    /^MemTotal:/ {mt=$2}
+    /^MemAvailable:/ {ma=$2}
+    /^SwapTotal:/ {st=$2}
+    /^SwapFree:/ {sf=$2}
+    END {
+      mu = mt - ma;
+      su = st - sf;
+      mp = (mt > 0) ? (mu * 100 / mt) : 0;
+      sp = (st > 0) ? (su * 100 / st) : 0;
+      printf "%s|%s|%s|%s|%s|%s|%s|%.0f|%.0f", mt, mu, ma, st, su, sf, (mt>0?1:0), mp, sp
+    }
+  ' /proc/meminfo 2>/dev/null
+}
+
+cpu_model() {
+  awk -F': ' '/model name/{print $2; exit} /Hardware/{print $2; exit}' /proc/cpuinfo 2>/dev/null
+}
+
+cpu_cores() {
+  logical=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)
+  physical=$(awk -F': ' '/cpu cores/{print $2; exit}' /proc/cpuinfo 2>/dev/null)
+  [ -z "$logical" ] && logical="n/a"
+  [ -z "$physical" ] && physical="$logical"
+  printf "%s|%s" "$physical" "$logical"
+}
+
+cpu_usage_percent() {
+  read -r _ u1 n1 s1 i1 w1 x1 y1 z1 _ < /proc/stat
+  : "${u1:=0}" "${n1:=0}" "${s1:=0}" "${i1:=0}" "${w1:=0}" "${x1:=0}" "${y1:=0}" "${z1:=0}"
+  t1=$((u1 + n1 + s1 + i1 + w1 + x1 + y1 + z1))
+  idle1=$((i1 + w1))
+  sleep 1
+  read -r _ u2 n2 s2 i2 w2 x2 y2 z2 _ < /proc/stat
+  : "${u2:=0}" "${n2:=0}" "${s2:=0}" "${i2:=0}" "${w2:=0}" "${x2:=0}" "${y2:=0}" "${z2:=0}"
+  t2=$((u2 + n2 + s2 + i2 + w2 + x2 + y2 + z2))
+  idle2=$((i2 + w2))
+  dt=$((t2 - t1))
+  didle=$((idle2 - idle1))
+  if [ "$dt" -gt 0 ]; then
+    awk -v dt="$dt" -v di="$didle" 'BEGIN{printf "%.0f", (dt-di)*100/dt}'
+  else
+    printf "0"
+  fi
+}
+
+root_disk_line() {
+  df -Pk / 2>/dev/null | awk 'NR==2{print $2"|"$3"|"$4"|"$5"|"$1"|"$6}'
+}
+
+print_overview() {
+  host=$(hostname 2>/dev/null)
+  os_name=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2; exit}' /etc/os-release 2>/dev/null)
+  [ -z "$os_name" ] && os_name="$(uname -s)"
+  kernel=$(uname -r 2>/dev/null)
+  arch=$(uname -m 2>/dev/null)
+  up=$(uptime_human)
+  user_name=$(id -un 2>/dev/null)
+  shell_name="${SHELL:-unknown}"
+  cpu=$(cpu_model)
+  cores=$(cpu_cores)
+  phys=${cores%%|*}
+  logc=${cores##*|}
+  mem=$(mem_snapshot)
+  mt=$(printf '%s' "$mem" | cut -d'|' -f1)
+  ma=$(printf '%s' "$mem" | cut -d'|' -f3)
+  su=$(printf '%s' "$mem" | cut -d'|' -f5)
+  st=$(printf '%s' "$mem" | cut -d'|' -f4)
+  root=$(root_disk_line)
+  rt=$(printf '%s' "$root" | cut -d'|' -f1)
+  ru=$(printf '%s' "$root" | cut -d'|' -f2)
+  rp=$(printf '%s' "$root" | cut -d'|' -f4 | tr -d '%')
+  ip=$(primary_ip)
+  la=$(load_avg)
+
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    printf '{'
+    printf '"hostname":"%s",' "$(json_escape "$host")"
+    printf '"os":"%s",' "$(json_escape "$os_name")"
+    printf '"kernel":"%s",' "$(json_escape "$kernel")"
+    printf '"architecture":"%s",' "$(json_escape "$arch")"
+    printf '"uptime":"%s",' "$(json_escape "$up")"
+    printf '"user":"%s",' "$(json_escape "$user_name")"
+    printf '"shell":"%s",' "$(json_escape "$shell_name")"
+    printf '"cpu_model":"%s",' "$(json_escape "$cpu")"
+    printf '"cpu_physical_cores":"%s",' "$(json_escape "$phys")"
+    printf '"cpu_logical_cores":"%s",' "$(json_escape "$logc")"
+    printf '"ram_total_kb":%s,' "$mt"
+    printf '"ram_available_kb":%s,' "$ma"
+    printf '"swap_total_kb":%s,' "$st"
+    printf '"swap_used_kb":%s,' "$su"
+    printf '"root_total_kb":%s,' "$rt"
+    printf '"root_used_kb":%s,' "$ru"
+    printf '"root_used_percent":%s,' "${rp:-0}"
+    printf '"primary_ip":"%s",' "$(json_escape "${ip:-}")"
+    printf '"load_avg":"%s"' "$(json_escape "$la")"
+    printf '}\n'
+    return
+  fi
+
+  section "System Overview"
+  kv "Hostname" "${host:-n/a}"
+  kv "OS" "${os_name:-n/a}"
+  kv "Kernel" "${kernel:-n/a}"
+  kv "Architecture" "${arch:-n/a}"
+  kv "Uptime" "${up:-n/a}"
+  kv "User" "${user_name:-n/a}"
+  kv "Shell" "${shell_name:-n/a}"
+  kv "CPU" "${cpu:-n/a}"
+  kv "CPU Cores" "physical ${phys:-n/a} / logical ${logc:-n/a}"
+  kv "RAM" "total $(human_kb "$mt"), available $(human_kb "$ma")"
+  if [ "${st:-0}" -gt 0 ] 2>/dev/null; then
+    swap_pct=$(awk -v u="$su" -v t="$st" 'BEGIN{printf "%.0f", (u*100)/t}')
+    kv "Swap" "used $(human_kb "$su") / $(human_kb "$st") ($(bar "$swap_pct"))"
+  else
+    kv "Swap" "not configured"
+  fi
+  kv "Root FS" "used $(human_kb "$ru") / $(human_kb "$rt") ($(bar "${rp:-0}"))"
+  kv "Primary IP" "${ip:-n/a}"
+  kv "Load Avg" "${la:-n/a}"
+}
+
+print_cpu() {
+  usage=$(cpu_usage_percent)
+  cpu=$(cpu_model)
+  cores=$(cpu_cores)
+  phys=${cores%%|*}
+  logc=${cores##*|}
+  arch=$(uname -m 2>/dev/null)
+  freq=$(awk -F': ' '/cpu MHz/{sum+=$2; c++} END{if(c>0) printf "%.0f", sum/c}' /proc/cpuinfo 2>/dev/null)
+  load=$(load_avg)
+
+  section "CPU"
+  kv "Model" "${cpu:-n/a}"
+  kv "Architecture" "${arch:-n/a}"
+  kv "Cores" "physical ${phys:-n/a} / logical ${logc:-n/a}"
+  [ -n "$freq" ] && kv "Avg Frequency" "${freq} MHz"
+  kv "Usage" "$(bar "$usage")"
+  kv "Load Avg" "${load:-n/a}"
+
+  if [ "${1:-}" = "top" ] || [ "${1:-}" = "" ]; then
+    section "Top CPU Processes"
+    ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null | head -n 11 | sed 's/^/  /'
+  fi
+}
+
+print_memory() {
+  mem=$(mem_snapshot)
+  mt=$(printf '%s' "$mem" | cut -d'|' -f1)
+  mu=$(printf '%s' "$mem" | cut -d'|' -f2)
+  ma=$(printf '%s' "$mem" | cut -d'|' -f3)
+  st=$(printf '%s' "$mem" | cut -d'|' -f4)
+  su=$(printf '%s' "$mem" | cut -d'|' -f5)
+  mp=$(printf '%s' "$mem" | cut -d'|' -f8)
+  sp=$(printf '%s' "$mem" | cut -d'|' -f9)
+
+  section "Memory"
+  kv "Total" "$(human_kb "$mt")"
+  kv "Used" "$(human_kb "$mu")"
+  kv "Available" "$(human_kb "$ma")"
+  kv "Utilization" "$(bar "$mp")"
+  if [ "$st" -gt 0 ] 2>/dev/null; then
+    kv "Swap" "$(human_kb "$su") / $(human_kb "$st") ($(bar "$sp"))"
+  else
+    kv "Swap" "not configured"
+  fi
+
+  if [ "${1:-}" = "top" ] || [ "${1:-}" = "" ]; then
+    section "Top Memory Processes"
+    ps -eo pid,user,%cpu,%mem,rss,comm --sort=-%mem 2>/dev/null | head -n 11 | sed 's/^/  /'
+  fi
+}
+
+print_disk() {
+  sub=${1:-usage}
+  case "$sub" in
+    list|usage|"")
+      section "Disk Usage"
+      if have lsblk; then
+        kv "Block Devices" ""
+        lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT,TYPE 2>/dev/null | sed 's/^/  /'
+      else
+        warn "lsblk not found; showing filesystem usage only"
+      fi
+      kv "Filesystems" ""
+      df -hT 2>/dev/null | sed 's/^/  /'
+      ;;
+    largest)
+      shift || true
+      target=${1:-.}
+      if [ ! -d "$target" ]; then
+        err "Directory not found: $target"
+        return 1
+      fi
+      section "Largest items in $target"
+      du -xh -- "$target" 2>/dev/null | sort -hr | head -n 20 | sed 's/^/  /'
+      ;;
+    *)
+      err "Unknown disk subcommand: $sub"
+      return 1
+      ;;
+  esac
+}
+
+print_network() {
+  sub=${1:-overview}
+  case "$sub" in
+    overview|"")
+      section "Network"
+      if have ip; then
+        kv "Interfaces" ""
+        ip -brief addr 2>/dev/null | sed 's/^/  /'
+        gw=$(ip route 2>/dev/null | awk '/default/{print $3; exit}')
+        kv "Default Gateway" "${gw:-n/a}"
+      elif have ifconfig; then
+        ifconfig 2>/dev/null | sed 's/^/  /'
+      else
+        warn "Neither ip nor ifconfig is available"
+      fi
+      if [ -r /etc/resolv.conf ]; then
+        dns=$(awk '/^nameserver/{print $2}' /etc/resolv.conf | paste -sd ',' -)
+        kv "DNS" "${dns:-n/a}"
+      fi
+      ;;
+    interfaces)
+      section "Network Interfaces"
+      if have ip; then
+        ip -brief addr 2>/dev/null | sed 's/^/  /'
+      else
+        ifconfig 2>/dev/null | sed 's/^/  /'
+      fi
+      ;;
+    connections)
+      section "Active Connections"
+      if have ss; then
+        ss -tunap 2>/dev/null | sed 's/^/  /'
+      elif have netstat; then
+        netstat -tunap 2>/dev/null | sed 's/^/  /'
+      else
+        warn "ss/netstat not available"
+      fi
+      ;;
+    ports)
+      section "Listening Ports"
+      if have ss; then
+        ss -tuln 2>/dev/null | sed 's/^/  /'
+      elif have netstat; then
+        netstat -tuln 2>/dev/null | sed 's/^/  /'
+      else
+        warn "ss/netstat not available"
+      fi
+      ;;
+    dns)
+      section "DNS"
+      if [ -r /etc/resolv.conf ]; then
+        grep -E '^(nameserver|search|options)' /etc/resolv.conf | sed 's/^/  /'
+      else
+        warn "No resolv.conf found"
+      fi
+      ;;
+    ping)
+      target=${2:-}
+      [ -z "$target" ] && { err "Usage: linuxinfo net ping <host>"; return 1; }
+      section "Ping $target"
+      ping -c 4 "$target" 2>/dev/null | sed 's/^/  /'
+      ;;
+    *)
+      err "Unknown network subcommand: $sub"
+      return 1
+      ;;
+  esac
+}
+
+print_tree() {
+  path="${1:-.}"
+  depth=3
+  mode="all"
+  show_hidden=0
+  shift || true
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --depth)
+        depth=${2:-3}
+        shift 2
+        ;;
+      --files)
+        mode="files"
+        shift
+        ;;
+      --dirs)
+        mode="dirs"
+        shift
+        ;;
+      --hidden)
+        show_hidden=1
+        shift
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+
+  [ ! -d "$path" ] && { err "Directory not found: $path"; return 1; }
+
+  section "Tree: $path"
+  find_args="-mindepth 1 -maxdepth $depth"
+  [ "$show_hidden" -eq 0 ] && find_args="$find_args -not -path '*/.*'"
+  case "$mode" in
+    files) find_args="$find_args -type f" ;;
+    dirs) find_args="$find_args -type d" ;;
+  esac
+
+  count=0
+  dcount=0
+  fcount=0
+  while IFS= read -r -d '' item; do
+    rel=${item#"$path"/}
+    level=$(printf '%s' "$rel" | awk -F'/' '{print NF-1}')
+    prefix=""
+    i=0
+    while [ "$i" -lt "$level" ]; do prefix="$prefix|  "; i=$((i+1)); done
+    base=$(basename "$item")
+    if [ -L "$item" ]; then
+      printf "  %s|- %s -> %s\n" "$prefix" "$base" "$(readlink "$item" 2>/dev/null)"
+    else
+      printf "  %s|- %s\n" "$prefix" "$base"
+    fi
+    count=$((count+1))
+    [ -d "$item" ] && dcount=$((dcount+1))
+    [ -f "$item" ] && fcount=$((fcount+1))
+  done < <(eval "find \"\$path\" $find_args -print0" 2>/dev/null)
+  kv "Items" "$count (dirs: $dcount, files: $fcount)"
+}
+
+parse_modified_days() {
+  val="$1"
+  case "$val" in
+    *d) printf '%s' "${val%d}" ;;
+    *) printf '' ;;
+  esac
+}
+
+print_find() {
+  name=""
+  root="."
+  ftype=""
+  size=""
+  mod=""
+  icase=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --name)
+        name=${2:-}
+        shift 2
+        ;;
+      --path)
+        root=${2:-.}
+        shift 2
+        ;;
+      --size)
+        size=${2:-}
+        shift 2
+        ;;
+      --modified)
+        mod=${2:-}
+        shift 2
+        ;;
+      --type)
+        ftype=${2:-}
+        shift 2
+        ;;
+      -i|--ignore-case)
+        icase=1
+        shift
+        ;;
+      *)
+        if [ -z "$name" ]; then
+          name=$1
+        elif [ "$root" = "." ]; then
+          root=$1
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  [ -z "$name" ] && name='*'
+  [ ! -d "$root" ] && { err "Search root not found: $root"; return 1; }
+
+  section "Find"
+  kv "Root" "$root"
+  kv "Pattern" "$name"
+
+  find_cmd=(find "$root")
+
+  if [ "$icase" -eq 1 ]; then
+    find_cmd+=( -iname "$name" )
+  else
+    find_cmd+=( -name "$name" )
+  fi
+
+  case "$ftype" in
+    file) find_cmd+=( -type f ) ;;
+    dir) find_cmd+=( -type d ) ;;
+  esac
+
+  [ -n "$size" ] && find_cmd+=( -size "$size" )
+
+  if [ -n "$mod" ]; then
+    days=$(parse_modified_days "$mod")
+    [ -n "$days" ] && find_cmd+=( -mtime "-$days" )
+  fi
+
+  find_cmd+=( -print0 )
+
+  results=0
+  "${find_cmd[@]}" 2>/dev/null | while IFS= read -r -d '' f; do
+    statline=$(stat -c '%F|%s|%y' "$f" 2>/dev/null)
+    ftype_out=$(printf '%s' "$statline" | cut -d'|' -f1)
+    size_out=$(printf '%s' "$statline" | cut -d'|' -f2)
+    mod_out=$(printf '%s' "$statline" | cut -d'|' -f3 | cut -d'.' -f1)
+    printf "  %s | %s bytes | %s | %s\n" "$f" "${size_out:-0}" "${mod_out:-n/a}" "${ftype_out:-unknown}"
+    results=$((results + 1))
+  done
+  kv "Note" "Use --type file|dir, --size +100M, --modified 7d"
+}
+
+print_processes() {
+  sub=${1:-top}
+  case "$sub" in
+    top|"")
+      section "Top Processes"
+      ps -eo pid,user,%cpu,%mem,lstart,comm --sort=-%cpu 2>/dev/null | head -n 16 | sed 's/^/  /'
+      ;;
+    find)
+      term=${2:-}
+      [ -z "$term" ] && { err "Usage: linuxinfo ps find <name>"; return 1; }
+      section "Process search: $term"
+      ps -eo pid,user,%cpu,%mem,lstart,cmd 2>/dev/null | awk -v t="$term" 'BEGIN{IGNORECASE=1} NR==1 || index($0,t) > 0 {print}' | sed 's/^/  /'
+      ;;
+    pid)
+      pid=${2:-}
+      [ -z "$pid" ] && { err "Usage: linuxinfo ps pid <pid>"; return 1; }
+      section "Process PID $pid"
+      ps -p "$pid" -o pid,user,%cpu,%mem,lstart,cmd 2>/dev/null | sed 's/^/  /'
+      ;;
+    *)
+      err "Unknown process subcommand: $sub"
+      return 1
+      ;;
+  esac
+}
+
+print_user_sessions() {
+  section "User / Sessions"
+  kv "Current User" "$(id -un 2>/dev/null)"
+  kv "UID/GID" "$(id -u 2>/dev/null)/$(id -g 2>/dev/null)"
+  kv "Groups" "$(id -nG 2>/dev/null)"
+  kv "Home" "${HOME:-n/a}"
+  kv "Shell" "${SHELL:-n/a}"
+  kv "Logged-in users" ""
+  who 2>/dev/null | sed 's/^/  /'
+  kv "Last login" ""
+  last -n 5 2>/dev/null | sed 's/^/  /'
+}
+
+print_services() {
+  sub=${1:-running}
+  if ! have systemctl; then
+    warn "systemctl not available on this system"
+    return 0
+  fi
+  case "$sub" in
+    running|"")
+      section "Running services"
+      systemctl list-units --type=service --state=running --no-pager 2>/dev/null | sed 's/^/  /'
+      ;;
+    failed)
+      section "Failed services"
+      systemctl list-units --type=service --state=failed --no-pager 2>/dev/null | sed 's/^/  /'
+      ;;
+    status)
+      svc=${2:-}
+      [ -z "$svc" ] && { err "Usage: linuxinfo services status <name>"; return 1; }
+      section "Service status: $svc"
+      systemctl status "$svc" --no-pager 2>/dev/null | sed 's/^/  /'
+      ;;
+    *)
+      err "Unknown services subcommand: $sub"
+      return 1
+      ;;
+  esac
+}
+
+print_logs() {
+  sub=${1:-system}
+  if ! have journalctl; then
+    warn "journalctl not available on this system"
+    return 0
+  fi
+  case "$sub" in
+    system|"")
+      section "Recent system logs"
+      journalctl -n 50 --no-pager 2>/dev/null | sed 's/^/  /'
+      ;;
+    kernel)
+      section "Kernel logs"
+      journalctl -k -n 50 --no-pager 2>/dev/null | sed 's/^/  /'
+      ;;
+    service)
+      svc=${2:-}
+      [ -z "$svc" ] && { err "Usage: linuxinfo logs service <name>"; return 1; }
+      section "Logs for service: $svc"
+      journalctl -u "$svc" -n 50 --no-pager 2>/dev/null | sed 's/^/  /'
+      ;;
+    *)
+      err "Unknown logs subcommand: $sub"
+      return 1
+      ;;
+  esac
+}
+
+print_health() {
+  section "System Health"
+  cpu=$(cpu_usage_percent)
+  mem=$(mem_snapshot)
+  mp=$(printf '%s' "$mem" | cut -d'|' -f8)
+  sp=$(printf '%s' "$mem" | cut -d'|' -f9)
+  root=$(root_disk_line)
+  rp=$(printf '%s' "$root" | cut -d'|' -f4 | tr -d '%')
+  up=$(uptime_human)
+  la=$(load_avg)
+
+  kv "CPU" "$(bar "$cpu")"
+  kv "Memory" "$(bar "$mp")"
+  kv "Disk /" "$(bar "${rp:-0}")"
+  kv "Swap" "$(bar "$sp")"
+  kv "Load Avg" "$la"
+  kv "Uptime" "$up"
+
+  if have systemctl; then
+    failed_count=$(systemctl list-units --type=service --state=failed --no-legend 2>/dev/null | wc -l | tr -d ' ')
+    kv "Failed services" "$failed_count"
+  else
+    kv "Failed services" "systemctl unavailable"
+  fi
+}
+
+print_kernel() { section "Kernel"; uname -a 2>/dev/null | sed 's/^/  /'; }
+print_uptime_cmd() { section "Uptime"; kv "Uptime" "$(uptime_human)"; }
+print_hostname_cmd() { section "Hostname"; kv "Hostname" "$(hostname 2>/dev/null)"; }
+
+print_environment() {
+  section "Environment"
+  env | sort | grep -Ev 'TOKEN|KEY|SECRET|PASSWORD|PASS=' | sed 's/^/  /'
+}
+
+print_file_info() {
+  target=${1:-}
+  [ -z "$target" ] && { err "Usage: linuxinfo file <path>"; return 1; }
+  section "File info: $target"
+  if have file; then
+    file -- "$target" 2>/dev/null | sed 's/^/  /'
+  else
+    stat -- "$target" 2>/dev/null | sed 's/^/  /'
+  fi
+}
+
+print_permissions() {
+  target=${1:-}
+  [ -z "$target" ] && { err "Usage: linuxinfo permissions <path>"; return 1; }
+  section "Permissions: $target"
+  ls -ld -- "$target" 2>/dev/null | sed 's/^/  /'
+}
+
+print_size() {
+  target=${1:-}
+  [ -z "$target" ] && { err "Usage: linuxinfo size <path>"; return 1; }
+  section "Size: $target"
+  du -sh -- "$target" 2>/dev/null | sed 's/^/  /'
+}
+
+print_count() {
+  target=${1:-}
+  [ -z "$target" ] && { err "Usage: linuxinfo count <path>"; return 1; }
+  [ ! -d "$target" ] && { err "Not a directory: $target"; return 1; }
+  section "Count: $target"
+  files=$(find "$target" -type f 2>/dev/null | wc -l | tr -d ' ')
+  dirs=$(find "$target" -type d 2>/dev/null | wc -l | tr -d ' ')
+  kv "Files" "$files"
+  kv "Directories" "$dirs"
+}
+
+print_ports() { print_network ports; }
+print_routes() {
+  section "Routes"
+  if have ip; then
+    ip route 2>/dev/null | sed 's/^/  /'
+  elif have route; then
+    route -n 2>/dev/null | sed 's/^/  /'
+  else
+    warn "No route utility available"
+  fi
+}
+print_dns() { print_network dns; }
+
+print_hardware() {
+  sub=${1:-summary}
+  case "$sub" in
+    summary|"")
+      section "Hardware"
+      if have lscpu; then
+        lscpu 2>/dev/null | sed 's/^/  /'
+      else
+        kv "CPU" "$(cpu_model)"
+      fi
+      if have lsblk; then
+        section "Disk devices"
+        lsblk -o NAME,SIZE,TYPE,MOUNTPOINT 2>/dev/null | sed 's/^/  /'
+      fi
+      ;;
+    usb)
+      section "USB"
+      if have lsusb; then lsusb 2>/dev/null | sed 's/^/  /'; else warn "lsusb not available"; fi
+      ;;
+    pci)
+      section "PCI"
+      if have lspci; then lspci 2>/dev/null | sed 's/^/  /'; else warn "lspci not available"; fi
+      ;;
+    disks)
+      section "Disks"
+      if have lsblk; then lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT,MODEL 2>/dev/null | sed 's/^/  /'; else warn "lsblk not available"; fi
+      ;;
+    *)
+      err "Unknown hardware subcommand: $sub"
+      return 1
+      ;;
+  esac
+}
+
+show_help() {
+  cat <<'HELP'
+linuxinfo - Linux Swiss Army Knife utility
+
+Usage:
+  linuxinfo [command] [subcommand] [options]
+
+Global options:
+  -h, --help         Show help
+  -v, --version      Show version
+  --no-color         Disable colors
+  --plain            Plain text output (same as --no-color)
+  --json             JSON output (supported on overview/system)
+
+Main commands:
+  system|overview              System dashboard (default)
+  cpu [usage|info|top]
+  memory|ram [top]
+  disk|storage [list|usage|largest <path>]
+  network|net [interfaces|connections|ports|dns|ping <host>]
+  tree [path] [--depth N] [--files|--dirs] [--hidden]
+  find [pattern] [path] [--name PAT] [--path ROOT] [--size +100M] [--modified 7d] [--type file|dir] [-i]
+  processes|ps [top|find <name>|pid <pid>]
+  user|users|sessions
+  services [running|failed|status <name>]
+  logs [kernel|service <name>]
+  health [cpu|memory|disk]
+
+Additional commands:
+  kernel | uptime | hostname | environment
+  file <path> | permissions <path> | size <path> | count <path>
+  ports | routes | dns
+  hardware [usb|pci|disks]
+
+Examples:
+  linuxinfo
+  linuxinfo cpu top
+  linuxinfo memory
+  linuxinfo disk largest /var/log
+  linuxinfo net ping example.com
+  linuxinfo tree /etc --depth 2 --dirs
+  linuxinfo find "*.log" /var/log --type file
+HELP
+}
+
+show_command_help() {
+  cmd=${1:-}
+  case "$cmd" in
+    disk|storage)
+      printf "Usage: linuxinfo disk [list|usage|largest <path>]\n"
+      ;;
+    tree)
+      printf "Usage: linuxinfo tree [path] [--depth N] [--files|--dirs] [--hidden]\n"
+      ;;
+    find)
+      printf "Usage: linuxinfo find [pattern] [path] [--name PAT] [--path ROOT] [--size +100M] [--modified 7d] [--type file|dir] [-i]\n"
+      ;;
+    *)
+      show_help
+      ;;
+  esac
+}
+
+normalize_primary() {
+  case "$1" in
+    overview) echo system ;;
+    ram) echo memory ;;
+    storage) echo disk ;;
+    net) echo network ;;
+    ps) echo processes ;;
+    users|sessions) echo user ;;
+    *) echo "$1" ;;
+  esac
+}
+
+main() {
+  args=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --no-color|--plain)
+        USE_COLOR=0
+        shift
+        ;;
+      --json)
+        OUTPUT_MODE="json"
+        shift
+        ;;
+      -h|--help)
+        show_help
+        exit 0
+        ;;
+      -v|--version)
+        printf "%s %s\n" "$SCRIPT_NAME" "$VERSION"
+        exit 0
+        ;;
+      *)
+        args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  set -- "${args[@]}"
+
+  [ "$#" -eq 0 ] && { print_overview; exit 0; }
+
+  if [ "$1" = "help" ]; then
+    show_command_help "${2:-}"
+    exit 0
+  fi
+
+  cmd=$(normalize_primary "$1")
+  sub="${2:-}"
+
+  case "$cmd" in
+    system)
+      print_overview
+      ;;
+    cpu)
+      case "$sub" in
+        usage|info|top|"") print_cpu "$sub" ;;
+        *) err "Unknown cpu subcommand: $sub"; exit 1 ;;
+      esac
+      ;;
+    memory)
+      case "$sub" in
+        top|"") print_memory "$sub" ;;
+        *) print_memory "" ;;
+      esac
+      ;;
+    disk)
+      print_disk "$sub" "${3:-}"
+      ;;
+    network)
+      print_network "$sub" "${3:-}"
+      ;;
+    tree)
+      if [ "$#" -gt 1 ] && [ "${2#--}" = "$2" ]; then
+        path="$2"
+        shift 2
+        print_tree "$path" "$@"
+      else
+        shift 1
+        print_tree "." "$@"
+      fi
+      ;;
+    find)
+      shift 1
+      print_find "$@"
+      ;;
+    processes)
+      print_processes "$sub" "${3:-}"
+      ;;
+    user)
+      print_user_sessions
+      ;;
+    services)
+      print_services "$sub" "${3:-}"
+      ;;
+    logs)
+      print_logs "$sub" "${3:-}"
+      ;;
+    health)
+      print_health
+      ;;
+    kernel)
+      print_kernel
+      ;;
+    uptime)
+      print_uptime_cmd
+      ;;
+    hostname)
+      print_hostname_cmd
+      ;;
+    environment)
+      print_environment
+      ;;
+    file)
+      print_file_info "${2:-}"
+      ;;
+    permissions)
+      print_permissions "${2:-}"
+      ;;
+    size)
+      print_size "${2:-}"
+      ;;
+    count)
+      print_count "${2:-}"
+      ;;
+    ports)
+      print_ports
+      ;;
+    routes)
+      print_routes
+      ;;
+    dns)
+      print_dns
+      ;;
+    hardware)
+      print_hardware "$sub"
+      ;;
+    *)
+      err "Unknown command: $1"
+      show_help
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
