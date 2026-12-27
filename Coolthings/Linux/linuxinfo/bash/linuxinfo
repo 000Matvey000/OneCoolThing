@@ -1,4 +1,4 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env bash
 
 set -u
 
@@ -24,6 +24,13 @@ c_yellow() { [ "$USE_COLOR" -eq 1 ] && printf '\033[33m'; }
 c_cyan() { [ "$USE_COLOR" -eq 1 ] && printf '\033[36m'; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+is_non_negative_integer() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
 
 section() {
   printf "\n%s%s== %s ==%s\n" "$(c_bold)" "$(c_cyan)" "$1" "$(c_reset)"
@@ -385,7 +392,7 @@ print_network() {
 }
 
 print_tree() {
-  path="${1:-.}"
+  tree_path="${1:-.}"
   depth=3
   mode="all"
   show_hidden=0
@@ -394,7 +401,12 @@ print_tree() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --depth)
-        depth=${2:-3}
+        [ "$#" -lt 2 ] && { err "Missing value for --depth"; return 1; }
+        depth=$2
+        if ! is_non_negative_integer "$depth"; then
+          err "--depth must be a non-negative integer"
+          return 1
+        fi
         shift 2
         ;;
       --files)
@@ -409,27 +421,33 @@ print_tree() {
         show_hidden=1
         shift
         ;;
+      --*)
+        err "Unknown tree option: $1"
+        return 1
+        ;;
       *)
         shift
         ;;
     esac
   done
 
-  [ ! -d "$path" ] && { err "Directory not found: $path"; return 1; }
+  [ ! -d "$tree_path" ] && { err "Directory not found: $tree_path"; return 1; }
 
-  section "Tree: $path"
-  find_args="-mindepth 1 -maxdepth $depth"
-  [ "$show_hidden" -eq 0 ] && find_args="$find_args -not -path '*/.*'"
+  section "Tree: $tree_path"
+
+  find_cmd=(find "$tree_path" -mindepth 1 -maxdepth "$depth")
+  [ "$show_hidden" -eq 0 ] && find_cmd+=( -not -path '*/.*' )
   case "$mode" in
-    files) find_args="$find_args -type f" ;;
-    dirs) find_args="$find_args -type d" ;;
+    files) find_cmd+=( -type f ) ;;
+    dirs) find_cmd+=( -type d ) ;;
   esac
+  find_cmd+=( -print )
 
   count=0
   dcount=0
   fcount=0
-  while IFS= read -r -d '' item; do
-    rel=${item#"$path"/}
+  while IFS= read -r item; do
+    rel=${item#"$tree_path"/}
     level=$(printf '%s' "$rel" | awk -F'/' '{print NF-1}')
     prefix=""
     i=0
@@ -443,16 +461,22 @@ print_tree() {
     count=$((count+1))
     [ -d "$item" ] && dcount=$((dcount+1))
     [ -f "$item" ] && fcount=$((fcount+1))
-  done < <(eval "find \"\$path\" $find_args -print0" 2>/dev/null)
+  done < <("${find_cmd[@]}" 2>/dev/null)
   kv "Items" "$count (dirs: $dcount, files: $fcount)"
 }
 
 parse_modified_days() {
   val="$1"
   case "$val" in
-    *d) printf '%s' "${val%d}" ;;
-    *) printf '' ;;
+    *d)
+      days=${val%d}
+      if is_non_negative_integer "$days"; then
+        printf '%s' "$days"
+        return 0
+      fi
+      ;;
   esac
+  return 1
 }
 
 print_find() {
@@ -466,28 +490,37 @@ print_find() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --name)
+        [ "$#" -lt 2 ] && { err "Missing value for --name"; return 1; }
         name=${2:-}
         shift 2
         ;;
       --path)
+        [ "$#" -lt 2 ] && { err "Missing value for --path"; return 1; }
         root=${2:-.}
         shift 2
         ;;
       --size)
+        [ "$#" -lt 2 ] && { err "Missing value for --size"; return 1; }
         size=${2:-}
         shift 2
         ;;
       --modified)
+        [ "$#" -lt 2 ] && { err "Missing value for --modified"; return 1; }
         mod=${2:-}
         shift 2
         ;;
       --type)
+        [ "$#" -lt 2 ] && { err "Missing value for --type"; return 1; }
         ftype=${2:-}
         shift 2
         ;;
       -i|--ignore-case)
         icase=1
         shift
+        ;;
+      --*)
+        err "Unknown find option: $1"
+        return 1
         ;;
       *)
         if [ -z "$name" ]; then
@@ -516,28 +549,39 @@ print_find() {
   fi
 
   case "$ftype" in
+    "")
+      ;;
     file) find_cmd+=( -type f ) ;;
     dir) find_cmd+=( -type d ) ;;
+    *)
+      err "Invalid --type value: $ftype (expected file or dir)"
+      return 1
+      ;;
   esac
 
   [ -n "$size" ] && find_cmd+=( -size "$size" )
 
   if [ -n "$mod" ]; then
-    days=$(parse_modified_days "$mod")
-    [ -n "$days" ] && find_cmd+=( -mtime "-$days" )
+    if days=$(parse_modified_days "$mod"); then
+      find_cmd+=( -mtime "-$days" )
+    else
+      err "Invalid --modified value: $mod (expected Nd, for example 7d)"
+      return 1
+    fi
   fi
 
-  find_cmd+=( -print0 )
+  find_cmd+=( -print )
 
   results=0
-  "${find_cmd[@]}" 2>/dev/null | while IFS= read -r -d '' f; do
+  while IFS= read -r f; do
     statline=$(stat -c '%F|%s|%y' "$f" 2>/dev/null)
     ftype_out=$(printf '%s' "$statline" | cut -d'|' -f1)
     size_out=$(printf '%s' "$statline" | cut -d'|' -f2)
     mod_out=$(printf '%s' "$statline" | cut -d'|' -f3 | cut -d'.' -f1)
     printf "  %s | %s bytes | %s | %s\n" "$f" "${size_out:-0}" "${mod_out:-n/a}" "${ftype_out:-unknown}"
     results=$((results + 1))
-  done
+  done < <("${find_cmd[@]}" 2>/dev/null)
+  kv "Matches" "$results"
   kv "Note" "Use --type file|dir, --size +100M, --modified 7d"
 }
 
@@ -892,9 +936,9 @@ main() {
       ;;
     tree)
       if [ "$#" -gt 1 ] && [ "${2#--}" = "$2" ]; then
-        path="$2"
+        tree_path="$2"
         shift 2
-        print_tree "$path" "$@"
+        print_tree "$tree_path" "$@"
       else
         shift 1
         print_tree "." "$@"

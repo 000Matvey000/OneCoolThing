@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="/home/runner/work/OneCoolThing/OneCoolThing"
-BASH_BIN="$REPO_ROOT/Coolthings/Linux/bash/linuxinfo"
-ZSH_BIN="$REPO_ROOT/Coolthings/Linux/zsh/linuxinfo"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LINUXINFO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+BASH_BIN="$LINUXINFO_ROOT/bash/linuxinfo"
+ZSH_BIN="$LINUXINFO_ROOT/zsh/linuxinfo"
 
 assert_contains() {
   local haystack="$1"
@@ -68,11 +69,14 @@ run_suite() {
 
   rm -rf "$tmpdir"
 
-  if "$bin" does-not-exist >/tmp/linuxinfo-invalid.out 2>&1; then
+  invalid_out=$(mktemp)
+  if "$bin" does-not-exist >"$invalid_out" 2>&1; then
     echo "FAIL: $shell_name invalid command should fail"
+    rm -f "$invalid_out"
     exit 1
   fi
-  assert_contains "$(cat /tmp/linuxinfo-invalid.out)" "Unknown command" "$shell_name invalid command"
+  assert_contains "$(cat "$invalid_out")" "Unknown command" "$shell_name invalid command"
+  rm -f "$invalid_out"
 
   out="$($bin --json system)"
   assert_contains "$out" "\"hostname\"" "$shell_name json overview"

@@ -16,14 +16,17 @@ It provides one command for common diagnostics:
 ```text
 Coolthings/Linux/
 ├── README.md
-├── bash/
-│   ├── linuxinfo
-│   └── README.md
-├── zsh/
-│   ├── linuxinfo
-│   └── README.md
-└── examples/
-    └── README.md
+└── linuxinfo/
+    ├── bash/
+    │   ├── linuxinfo
+    │   └── README.md
+    ├── zsh/
+    │   ├── linuxinfo
+    │   └── README.md
+    ├── examples/
+    │   └── README.md
+    └── tests/
+        └── run-tests.sh
 ```
 
 ## Supported distributions
@@ -43,23 +46,29 @@ The utility detects missing optional tools and degrades gracefully.
 ### Bash version
 
 ```bash
-chmod +x /absolute/path/to/Coolthings/Linux/bash/linuxinfo
-/absolute/path/to/Coolthings/Linux/bash/linuxinfo --help
+chmod +x /absolute/path/to/Coolthings/Linux/linuxinfo/bash/linuxinfo
+/absolute/path/to/Coolthings/Linux/linuxinfo/bash/linuxinfo --help
 ```
 
 ### Zsh version
 
 ```bash
-chmod +x /absolute/path/to/Coolthings/Linux/zsh/linuxinfo
-/absolute/path/to/Coolthings/Linux/zsh/linuxinfo --help
+chmod +x /absolute/path/to/Coolthings/Linux/linuxinfo/zsh/linuxinfo
+/absolute/path/to/Coolthings/Linux/linuxinfo/zsh/linuxinfo --help
 ```
 
 Optional PATH setup:
 
 ```bash
 mkdir -p "$HOME/bin"
-cp /absolute/path/to/Coolthings/Linux/bash/linuxinfo "$HOME/bin/linuxinfo"
+cp /absolute/path/to/Coolthings/Linux/linuxinfo/bash/linuxinfo "$HOME/bin/linuxinfo"
 chmod +x "$HOME/bin/linuxinfo"
+```
+
+### Run tests
+
+```bash
+bash /absolute/path/to/Coolthings/Linux/linuxinfo/tests/run-tests.sh
 ```
 
 ## Global options

@@ -1,0 +1,3 @@
+bash/linuxinfo text eol=lf
+zsh/linuxinfo text eol=lf
+tests/run-tests.sh text eol=lf

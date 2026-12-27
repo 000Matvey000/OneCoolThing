@@ -8,8 +8,8 @@
 ## Run
 
 ```bash
-chmod +x /absolute/path/to/Coolthings/Linux/zsh/linuxinfo
-/absolute/path/to/Coolthings/Linux/zsh/linuxinfo
+chmod +x /absolute/path/to/Coolthings/Linux/linuxinfo/zsh/linuxinfo
+/absolute/path/to/Coolthings/Linux/linuxinfo/zsh/linuxinfo
 ```
 
 ## Examples
